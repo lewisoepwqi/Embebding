@@ -64,6 +64,10 @@ services:
       - "0.0.0.0"
       - "--port"
       - "8081"
+      # 关闭 prompt cache（llama.cpp 9765+ 默认 8GB，对 embedding 服务纯浪费：每次输入
+      # 几乎都是唯一文本，命中率近 0，却把 8GB RAM 占满）。见 PR #16391。
+      - "--cache-ram"
+      - "0"
 
     healthcheck:
       # llama-server 提供 /health；起来后返回 200。

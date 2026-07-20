@@ -106,3 +106,28 @@ docker compose pull && docker compose up -d   # 升级镜像
 - **`could not select device driver "nvidia"`**：nvidia-container-toolkit 没装好，见 `LLM/docker/setup_docker_gpu.sh`。
 - **端口被占**：8081 若被占改 `EMBED_SERVER_PORT`；确认与 Qwen 8080 不撞。
 - **向量维度不对/全 0**：确认 `EMBED_POOLING` 与模型匹配（Qwen3-Embedding=last、bge=cls）。
+
+### 内存占用异常高（容器吃满 ~8GB RAM）
+
+**现象**：`docker stats` 看 `Qwen3-Embedding-0.6B` 内存 9GB+，但模型只有 0.6B，远超预期（应 <1GB）。
+
+**定位**：进容器看 `/proc/1/smaps`，发现 `[heap]` 占 8GB+；再翻 `docker logs`：
+
+```
+I srv  load_model: prompt cache is enabled, size limit: 8192 MiB
+I srv update: cache state: 677 prompts, 8186.165 MiB (limits: 8192.000 MiB)
+```
+
+**根因**：llama.cpp 9765（[PR #16391](https://github.com/ggml-org/llama.cpp/pull/16391)）默认开 **8GB prompt cache**。对 embedding 服务是纯浪费——每次输入几乎都是唯一文本（合同摘要/查询），**命中率近 0**，却把 8GB RAM 占满后才触发 LRU 淘汰。
+
+**修复**（已固化在 compose）：`command` 加 `--cache-ram 0` 关闭 prompt cache。日志确认生效：
+
+```
+W srv init: --cache-idle-slots requires --cache-ram, disabling
+```
+
+> 经验：embedding / rerank 这种**无状态、输入高度离散**的服务一律禁用 prompt cache；只有对话补全那种**会话复用前缀**的场景才有价值。
+
+### `-ub` / `-c` 偏大虚占显存
+
+`.env` 的 `CONTEXT_SIZE` / `BATCH_SIZE` / `UBATCH_SIZE` 直接决定计算缓冲显存：0.6B 配 8192 会让 GPU 多吃 ~3–4GB（且不带来任何收益，因为合同摘要远不到 8192 token）。**默认 2048**，只有嵌超长文本时再按需调大（注意 `-ub` 须 ≥ 单条最长 token 数）。
