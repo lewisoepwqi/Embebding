@@ -21,5 +21,5 @@ curl -fsS "${BASE_URL}/embeddings" \
        || head -c 300)
 echo ""
 echo ""
-echo "==> 显存占用（确认嵌入模型在 GPU 上；默认应在 GPU 1）"
+echo "==> 显存占用（确认嵌入模型在 GPU 上；默认应在 GPU 0，与 Qwen3.5-9B 共卡）"
 nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv

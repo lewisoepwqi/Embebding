@@ -13,7 +13,22 @@ Ubuntu 22.04.5 LTS / NVIDIA Driver 535 / CUDA 12.2
 2x RTX A4000 16GB
 ```
 
-策略：**跑在第二张卡 GPU 1**（Qwen 在 GPU 0），两者零争抢。Qwen3-Embedding-0.6B Q8 仅 ~0.8GB，单张 16GB 远远富余。
+策略：默认跑在 **GPU 0**（与 Qwen3.5-9B 共卡）。GPU 1 已被 PaddleOCR 与 Rerank-VL 占满，
+0.6B 嵌入放 GPU 0 更合理（共卡仍有富余，见下「整机 GPU 分配」）。Qwen3-Embedding-0.6B Q8 生产配置下整机占用约 3.8GB，单张 16GB 富余。
+
+> 历史：本服务最初用 GPU 1 与 Qwen 零争抢；2026-07-30 GPU 1 显存腾挪（PaddleOCR + Rerank-VL 入驻）后改到 GPU 0。
+
+## 整机 GPU 分配（2× RTX A4000 16GB，2026-07-30 腾挪后实测）
+
+| GPU | 服务 | 实测占用 |
+|---|---|---|
+| 0 | Qwen3.5-9B（llama.cpp，镜像已钉 tag） | 8,132 MiB |
+| 0 | bge-reranker-v2-m3（llama.cpp） | 514 MiB |
+| 0 | **Qwen3-Embedding-0.6B（本服务，-c 16384 / -ub 2048）** | **约 3,838 MiB** |
+| 1 | PaddleOCR（OCR 服务） | 空闲 382 / **生产峰值 6,926** |
+| 1 | Rerank-VL（vLLM，Qwen3-VL-Reranker-2B） | 池子约 7,860（util 0.48） |
+
+GPU 0 合计约 12.5GB / 16GB；GPU 1 合计约 9.7GB / 16GB。共卡的关键纪律：**先确认同卡服务的生产峰值再分配**（OCR 轻量接口 650MiB 与生产 `/ingest` 6,926MiB 差 25 倍，详见 `~/app/OCR`）。
 
 ## 模型选型（二选一，都极小）
 
@@ -57,7 +72,7 @@ ls -lh ~/app/Embedding/models/Qwen3-Embedding-0.6B/
 
 ```bash
 cd ~/app/Embedding/docker
-cp .env.docker.example .env     # 默认 GPU 1 / 端口 8081 / Qwen3-Embedding-0.6B
+cp .env.docker.example .env     # 默认 GPU 0 / 端口 8081 / Qwen3-Embedding-0.6B
 docker compose up -d
 docker compose logs -f          # 出现 "server listening" 即就绪
 ```
@@ -68,7 +83,7 @@ docker compose logs -f          # 出现 "server listening" 即就绪
 cd ~/app/Embedding/docker && bash test_api.sh
 ```
 
-应看到 `/health` OK、`/v1/embeddings` 返回 1024 维向量，以及 `nvidia-smi` 里 GPU 1 占用 ~1GB。
+应看到 `/health` OK、`/v1/embeddings` 返回 1024 维向量，以及 `nvidia-smi` 里 GPU 0 本服务占用约 3.8GB（`-c 16384` 时；若 `-c` 更小则更低）。
 
 ## 合同雷达接入
 
@@ -110,11 +125,12 @@ docker compose pull && docker compose up -d   # 升级镜像
 | `-ub` `UBATCH_SIZE` | 单次前向的物理批 | **≥ 单条最长 token 数**（嵌入非因果、整条一次前向） | **重**(计算缓冲) |
 | `-b` `BATCH_SIZE` | 逻辑批 | 对嵌入请求几乎不构成约束，与 `-c` 对齐即可 | 轻 |
 
-实测显存（A4000 16GB，0.6B-Q8）：`-ub 2048` → 2.2GB，`-ub 4096` → 约 4GB，`-ub 8192` → 6.6GB；
-`-c` 从 2048 提到 4096 显存几乎没涨。
+实测显存（A4000 16GB，0.6B-Q8）：`-ub 2048` → 2.2GB，`-ub 4096` → 约 4GB，`-ub 8192` → 6.6GB（`-ub` 单项开销）；
+`-c` 小幅上调（2048→4096）显存几乎没涨，但**生产用的大 `-c`** 会按 `n_parallel` 放大 KV cache ——
+本服务 `-c 16384` / `-ub 2048` / `n_parallel=4` 整机实测约 **3,838 MiB**（比 `-c 4096` 时多了约 1.4GB）。
 
-所以正确做法是 **放大 `-c` 换容量（便宜），`-ub` 只给到覆盖最长单条的余量（贵）** ——
-不是三个一起调大，也不是靠 `-b`。
+所以正确做法是 **放大 `-c` 换容量（相对便宜），`-ub` 只给到覆盖最长单条的余量（贵）** ——
+不是三个一起调大，也不是靠 `-b`。`-c` 调很大时记得按 `n_parallel` 估算 KV cache 增量。
 
 **换算参考**：中文正文约 1 token/字符，`-c 16384` ≈ 一次请求最多约 1.6 万字符。
 
@@ -192,11 +208,17 @@ for n in (1,2,3,4,6,8,12,16):
 |---|---|
 | 2048 | 1 条 OK、2 条 OK、**4 条 ×2000 字符即崩** |
 | 4096 | 3 条 / 5745 字符 OK、**4 条 / 7445 字符 崩**（`Context size has been exceeded`） |
-| 16384 | 见本次调整后压测 |
+| 16384 | **20 条 / 11,200 字符 OK**（实测返回 20×1024 维，容器未重启） |
 
 起因是新接入的 KOS 政策知识库嵌的是正文切片（含 VLM 生成的图表描述），最长单条 1937 字符
 （中文约 1 token/字符），而调用方按 32 条一批发送 —— 整批 token 之和远超 `-c`。
 
-**处置**：放大 `-c`（16384 ≈ 一次 1.6 万字符），`-ub` 保持 4096（够装最长单条即可）。
+**处置**：放大 `-c`（16384 ≈ 一次 1.6 万字符，盖住调用方 `EMBED_MAX_BATCH_CHARS=12000` 的批 + 余量），
+`-ub` 降到 2048（库中最长分片 995 字符 / p99 1189，2048 token 有近 3 倍余量，够装最长单条即可）。
 **调用方也必须配合**：按**总字符/token 数**切批，而不是按条数 —— 否则几条超长文本照样撑爆 `-c`，
 把批量数字调小只是治标。
+
+> ⚠️ 2026-07-30 还踩了一刀：有人按「最长分片 995 字符」把 `-c` 当成单条上限降到 4096，但 `-c` 是
+> **整批 token 之和**上限。调用方 12,000 字符的批远超 4096，请求失败后被调用方吞成 NULL embedding
+>（DB 中约 30% 向量为空），而非进程崩溃——**故障是静默的**，比 abort 更难发现。改 `-c` 前务必先查
+> 调用方的批预算。
