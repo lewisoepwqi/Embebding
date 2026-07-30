@@ -51,15 +51,20 @@ services:
       - "${EMBED_POOLING:-last}"             # Qwen3-Embedding 用 last；换 bge-m3 改 cls
       - "-ngl"
       - "${N_GPU_LAYERS:-99}"
-      # 默认 2048：合同雷达嵌入的是短摘要（project_name+contract_name+scope_summary）/查询句，
-      # 远不需 8192。-ub 直接决定计算缓冲大小，8192 会让 0.6B 虚占数 GB 显存（实测 ~6.5GB）。
-      # 嵌长文本场景再按需在 .env 调大（注意 -ub 须 ≥ 单条最长 token 数）。
+      # 三个参数分工不同,**不要一起放大**:
+      #   -c  单条序列上限,须 ≥ 单条最长 token 数。
+      #   -ub 单次前向的物理批,**须 ≥ 单条最长 token 数**。显存大头(实测 2048→2.2GB、8192→6.6GB)。
+      #   -b  一次请求的总 token 预算,决定"能一次塞几条"。几乎不吃显存。
+      # 2026-07-30 由 2048/2048/2048 调为 4096/16384/4096:新增的 KOS 政策知识库嵌的是
+      # 正文切片(含 VLM 图表描述),最长单条约 1900 token,2048 单条就贴边;按 32 条一批发送时
+      # 总 token 远超 -b,llama.cpp abort → 容器 restart,调用方只看到 HTTP 500。
+      # 只嵌短摘要的部署可在 .env 里回到 2048,省约 1.5GB 显存。
       - "-c"
-      - "${CONTEXT_SIZE:-2048}"
+      - "${CONTEXT_SIZE:-4096}"
       - "-b"
-      - "${BATCH_SIZE:-2048}"
+      - "${BATCH_SIZE:-16384}"
       - "-ub"
-      - "${UBATCH_SIZE:-2048}"
+      - "${UBATCH_SIZE:-4096}"
       - "--host"
       - "0.0.0.0"
       - "--port"
