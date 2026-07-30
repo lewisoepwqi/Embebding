@@ -99,19 +99,24 @@ docker compose pull && docker compose up -d   # 升级镜像
 | 换端口 | `EMBED_SERVER_PORT=...`（勿撞 Qwen 的 8080） |
 | 换 GPU 卡 | `EMBED_GPU_DEVICE_ID=0`（与 Qwen 共卡也行，0.6B 占用小） |
 | 走 CPU | `N_GPU_LAYERS=0`（此规模 CPU 单次查询仍 <100ms） |
-| 嵌**长文本**（正文切片、图表描述） | `UBATCH_SIZE`/`CONTEXT_SIZE` ≥ 单条最长 token 数；`BATCH_SIZE` 按"一次塞几条"放大 |
-| 只嵌**短摘要**、想省显存 | 三个都回 `2048`（省约 1.5GB），前提是单条不超 2048 token |
+| 嵌**长文本**（正文切片、图表描述） | 放大 `CONTEXT_SIZE`（便宜）；`UBATCH_SIZE` 只需 ≥ 单条最长 token 数 |
+| 只嵌**短摘要**、想省显存 | 三个都回 `2048`（省约 1.5GB，省的是 `-ub`），前提是**整批**不超 2048 token |
 
 ### 三个批参数怎么定（别一起放大）
 
 | 参数 | 作用 | 硬约束 | 吃显存 |
 |---|---|---|---|
-| `-c` `CONTEXT_SIZE` | 单条序列上限 | ≥ 单条最长 token 数 | 中 |
-| `-ub` `UBATCH_SIZE` | 单次前向的物理批 | **≥ 单条最长 token 数**（嵌入非因果、整条一次前向） | **重** |
-| `-b` `BATCH_SIZE` | 一次请求的总 token 预算 | ≥ 单请求所有条目 token 之和 | 轻 |
+| `-c` `CONTEXT_SIZE` | **整批所有条目的 token 总和上限** | ≥ 单请求全部条目 token 之和 | **轻**(0.6B 的 KV cache 很小) |
+| `-ub` `UBATCH_SIZE` | 单次前向的物理批 | **≥ 单条最长 token 数**（嵌入非因果、整条一次前向） | **重**(计算缓冲) |
+| `-b` `BATCH_SIZE` | 逻辑批 | 对嵌入请求几乎不构成约束，与 `-c` 对齐即可 | 轻 |
 
-实测显存（A4000 16GB，0.6B-Q8）：`-ub 2048` → 2.2GB，`-ub 4096` → 约 4GB，`-ub 8192` → 6.6GB。
-所以正确做法是 **`-ub`/`-c` 只给到覆盖最长单条的余量，把吞吐交给 `-b`** —— 而不是三个一起调大。
+实测显存（A4000 16GB，0.6B-Q8）：`-ub 2048` → 2.2GB，`-ub 4096` → 约 4GB，`-ub 8192` → 6.6GB；
+`-c` 从 2048 提到 4096 显存几乎没涨。
+
+所以正确做法是 **放大 `-c` 换容量（便宜），`-ub` 只给到覆盖最长单条的余量（贵）** ——
+不是三个一起调大，也不是靠 `-b`。
+
+**换算参考**：中文正文约 1 token/字符，`-c 16384` ≈ 一次请求最多约 1.6 万字符。
 
 ## 排错
 
@@ -141,32 +146,57 @@ W srv init: --cache-idle-slots requires --cache-ram, disabling
 
 > 经验：embedding / rerank 这种**无状态、输入高度离散**的服务一律禁用 prompt cache；只有对话补全那种**会话复用前缀**的场景才有价值。
 
-### `-ub` / `-c` 偏大虚占显存
+### `-ub` 偏大虚占显存
 
-`-ub` / `-c` 直接决定计算缓冲显存：0.6B 配 8192 会让 GPU 多吃 ~4GB。若调用方只嵌短摘要（远不到 2048 token），把三个都设回 `2048` 可省约 1.5GB —— 但**先确认单条最长 token 数**，定小了不是变慢而是服务崩，见下条。
+`-ub` 决定计算缓冲显存：0.6B 配 8192 会让 GPU 多吃 ~4GB，而它**只需要装下最长的那一条**。
+`-c` 则相反——0.6B 的 KV cache 很小，放大它几乎不花显存，却直接决定「一次能塞多少内容」。
+若调用方只嵌短摘要，把三个都设回 `2048` 可省约 1.5GB —— 但**先确认整批 token 之和**，
+定小了不是变慢而是服务崩，见下条。
 
 ### 批参数定太小 → 服务被打崩（调用方看到 HTTP 500）
 
 **现象**：调用方批量嵌入时收到 `HTTP 500 Internal Server Error`，重试仍失败；服务端看着"自己重启了一下"，几秒后 `/health` 又恢复 200。单条小请求一直正常，所以很容易误判成"调用方的问题"。
 
-**根因**：单次请求的总 token 数超过 `-b`（或单条超过 `-ub`/`-c`）时，llama.cpp 直接 abort 退出，容器 `restart: unless-stopped` 把它拉起来。**不是 OOM，也不是超时。**
+**根因**：单次请求**所有条目的 token 之和**超过 `-c` 时，服务返回
+`{"error":{"message":"Context size has been exceeded."}}`；更极端时直接 abort 退出、
+由 `restart: unless-stopped` 拉起（表现为连接被重置）。**不是 OOM，也不是超时，也不是 `-b`。**
+
+> ⚠ **别用重复字符压测**。`'政'*2000` 这种会被 BPE 高度合并，token 数远小于字符数，
+> 测出来的边界是假的（本次排查就被它误导过一轮）。**必须用真实语料。**
 
 **定位**（从小到大压，崩的那一档就是边界）：
 
 ```bash
+# texts.json = 一个真实语料的 JSON 数组（从你的库里导最长的若干条），最长优先 = 最坏情况
 python3 -c "
-import json,urllib.request,time
-for n in (1,2,4,8,16,32):
-    body=json.dumps({'input':['政'*2000]*n}).encode()
+import json,urllib.request,urllib.error,time
+chunks=json.load(open('texts.json'))
+for n in (1,2,3,4,6,8,12,16):
+    batch=chunks[:n]; tot=sum(len(x) for x in batch)
+    body=json.dumps({'input':batch}).encode()
     req=urllib.request.Request('http://127.0.0.1:8081/v1/embeddings',body,{'content-type':'application/json'})
     t=time.time()
     try:
         with urllib.request.urlopen(req,timeout=180) as r: d=json.loads(r.read())
-        print(f'{n} 条 x 2000 字符  OK  {time.time()-t:.1f}s')
-    except Exception as e: print(f'{n} 条 x 2000 字符  崩  {type(e).__name__}')
+        print(f'{n:2d} 条 / {tot:6d} 字符  OK  {time.time()-t:.2f}s')
+    except urllib.error.HTTPError as e:
+        print(f'{n:2d} 条 / {tot:6d} 字符  HTTP {e.code}  {e.read().decode()[:120]}'); break
+    except Exception as e:
+        print(f'{n:2d} 条 / {tot:6d} 字符  {type(e).__name__}'); break
 "
 ```
 
-**2026-07-30 实测**（调整前 `-c/-b/-ub` 全 2048）：1 条 OK、2 条 OK、**4 条即崩**。起因是新接入的 KOS 政策知识库嵌的是正文切片（含 VLM 生成的图表描述），最长单条 1937 字符（中文约 1400–1900 token），而调用方按 32 条一批发送。
+**2026-07-30 实测**（真实政策切片，最长优先）：
 
-**处置**：`-ub`/`-c` 提到覆盖最长单条的余量（4096），`-b` 按"一次塞几条"放大（16384）。调用方侧也可以把批量调小，但那治标 —— 两条超长切片照样能超 `-b`；根治是按**总 token 数**而非条数切批。
+| `-c` | 结果 |
+|---|---|
+| 2048 | 1 条 OK、2 条 OK、**4 条 ×2000 字符即崩** |
+| 4096 | 3 条 / 5745 字符 OK、**4 条 / 7445 字符 崩**（`Context size has been exceeded`） |
+| 16384 | 见本次调整后压测 |
+
+起因是新接入的 KOS 政策知识库嵌的是正文切片（含 VLM 生成的图表描述），最长单条 1937 字符
+（中文约 1 token/字符），而调用方按 32 条一批发送 —— 整批 token 之和远超 `-c`。
+
+**处置**：放大 `-c`（16384 ≈ 一次 1.6 万字符），`-ub` 保持 4096（够装最长单条即可）。
+**调用方也必须配合**：按**总字符/token 数**切批，而不是按条数 —— 否则几条超长文本照样撑爆 `-c`，
+把批量数字调小只是治标。
