@@ -20,7 +20,7 @@ name: qwen3-embedding-0-6b
 
 services:
   llama-embed:
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda-b9765}
     container_name: Qwen3-Embedding-0.6B
     restart: unless-stopped
 
